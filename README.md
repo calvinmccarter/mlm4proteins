@@ -48,6 +48,42 @@ cfg = BeamSearchConfig(
 candidates = beam_search(seed_vh, mlm, mask, cfg)
 for c in candidates[:10]:
     print(c.edits, c.pll, c.sequence)
+
+### Initialize a shared beam from multiple sequences
+
+`multi_seed_beam_search` starts one beam from several sequences, then shares
+`beam_forward` frontier slots across all of them:
+
+```python
+import numpy as np
+from mmmlm.sampling.beam import BeamSearchConfig, multi_seed_beam_search
+
+seeds = accepted_sequences[:5]  # caller-ranked; equal lengths
+cfg = BeamSearchConfig(
+    edit_budget=5, beam_keep=1000, beam_forward=5, n_final=200,
+    temperature=1.0, gumbel=True, seed=17,
+)
+candidates = multi_seed_beam_search(
+    seeds, mlm, np.ones(len(seeds[0]), dtype=bool), cfg,
+)
+```
+
+The number of distinct seeds must not exceed `beam_forward`. Seeds are
+deduplicated in input order. The returned pool contains **up to 200 unique
+candidates per realized edit count**, across all seeds, rather than 200 per
+seed. Quotas are not guaranteed when the search produces too few candidates in
+a bucket. `beam_keep` controls intermediate retention independently of the
+frontier width.
+
+Each candidate's `seed_sequence` records its origin; `edits` is Hamming distance
+to that origin, not distance to the nearest input seed. Candidate lineages are
+preserved until frontier selection so overlapping seeds do not suppress valid
+outward steps. The frontier and final output contain unique sequences; a shared
+Gumbel draw per sequence avoids giving multiply reached sequences extra chances.
+The best-ranked lineage supplies the final provenance. Input seeds are excluded
+from the output. There are no per-seed quotas, so one seed can dominate the beam.
+
+`beam_search` remains the single-seed entry point with the same ranking behavior.
 ```
 
 ## Trastuzumab experiment
