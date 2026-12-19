@@ -17,6 +17,7 @@ adds Gumbel(0, 1) noise to balance likelihood and diversity (Kool et al. 2019).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections.abc import Sequence
 from typing import Callable
 
 import numpy as np
@@ -37,6 +38,7 @@ class BeamCandidate:
     depth: int = 0             # number of beam search steps taken to reach this child
     extra_scores: dict[str, float] = field(default_factory=dict)
     sort_key: float = 0.0      # value used for ranking at the most recent step
+    seed_sequence: str | None = None  # origin used for realized edit counts
 
 
 def _log_softmax_at_temperature(logits: torch.Tensor, temperature: float) -> torch.Tensor:
@@ -106,6 +108,7 @@ def _enumerate_children(
                     pll=float(child_pll),
                     edits=template.edits + edits_delta,
                     depth=template.depth + 1,
+                    seed_sequence=seed_sequence,
                 )
             )
     return children
@@ -134,45 +137,72 @@ def beam_search(
     config: BeamSearchConfig,
     scoring_functions: list[ScoringFunction] | None = None,
 ) -> list[BeamCandidate]:
-    """Run sequence-centric stochastic beam search.
+    """Run stochastic beam search from one seed; quotas are per edit bucket."""
+    return multi_seed_beam_search(
+        [seed_sequence], model, mutable_mask, config, scoring_functions
+    )
 
-    Args:
-        seed_sequence: Starting sequence. Search proceeds outward from here.
-        model: A :class:`ProteinMLM`. We call ``template_logits`` once per
-            template per beam step.
-        mutable_mask: ``bool[L]`` where True positions are eligible for
-            substitution.
-        config: hyperparameters.
-        scoring_functions: optional list of per-sequence scorers used for
-            multi-objective guidance. The MLM pseudo-perplexity is always
-            included alongside these as an additional objective.
 
-    Returns:
-        Up to ``config.n_final`` :class:`BeamCandidate`s, ranked by the most
-        recent step's ``sort_key``.
+def _unique_sequences(candidates: list[BeamCandidate]) -> list[BeamCandidate]:
+    """Keep the first ranked lineage per sequence, without consuming beam slots twice."""
+    seen: set[str] = set()
+    out = []
+    for candidate in candidates:
+        if candidate.sequence not in seen:
+            seen.add(candidate.sequence)
+            out.append(candidate)
+    return out
+
+
+def multi_seed_beam_search(
+    seed_sequences: Sequence[str],
+    model: ProteinMLM,
+    mutable_mask: np.ndarray,
+    config: BeamSearchConfig,
+    scoring_functions: list[ScoringFunction] | None = None,
+) -> list[BeamCandidate]:
+    """Initialize one shared beam with several seed sequences.
+
+    At most ``beam_forward`` distinct seeds may initialize the beam. Thereafter
+    at most ``beam_forward`` unique sequences are expanded per step, across all
+    seeds. Each candidate retains its originating seed in ``seed_sequence``;
+    ``edits`` is Hamming distance to that origin, not the closest input seed.
+    Forwarded candidates increase that distance by one each step.
+
+    The returned pool contains at most ``n_final`` unique sequences per realized
+    edit count, across all origins; it does not allocate equal quotas per seed.
+    Seed sequences themselves are excluded. If a sequence has several lineages,
+    the best-ranked copy supplies its output provenance. Lineages are retained
+    during expansion so a lower-edit copy cannot suppress a valid frontier copy.
+    A shared Gumbel draw per sequence avoids favoring multiply reached sequences.
     """
-    if len(seed_sequence) != mutable_mask.shape[0]:
-        raise ValueError(
-            f"seed length {len(seed_sequence)} != mask length {mutable_mask.shape[0]}"
-        )
+    if isinstance(seed_sequences, str):
+        raise TypeError("Pass a sequence of seeds, or use beam_search for one seed")
+    seeds = list(dict.fromkeys(seed_sequences))
+    if not seeds:
+        raise ValueError("At least one seed sequence is required")
+    if len(seeds) > config.beam_forward:
+        raise ValueError("Number of distinct seeds exceeds beam_forward")
+    for seed_sequence in seeds:
+        if len(seed_sequence) != mutable_mask.shape[0]:
+            raise ValueError(
+                f"seed length {len(seed_sequence)} != mask length {mutable_mask.shape[0]}"
+            )
     if config.guidance != "none" and not scoring_functions:
         raise ValueError(f"guidance={config.guidance!r} requires scoring_functions")
 
     rng = np.random.default_rng(config.seed)
 
-    # Step 0: evaluate seed, seed the beam.
-    seed_logits = model.template_logits(seed_sequence, positions=mutable_mask)
-    seed_log_marg = _log_softmax_at_temperature(seed_logits, config.temperature)
-    seed_pll = _self_pll_from_log_marginals(seed_sequence, seed_log_marg, mutable_mask)
-    seed_cand = BeamCandidate(
-        sequence=seed_sequence,
-        parent_pll=seed_pll,
-        pll=seed_pll,
-        edits=0,
-        depth=0,
-    )
-
-    forward_pool: list[BeamCandidate] = [seed_cand]
+    # Each seed starts at realized distance zero within the shared frontier.
+    forward_pool: list[BeamCandidate] = []
+    for seed_sequence in seeds:
+        seed_logits = model.template_logits(seed_sequence, positions=mutable_mask)
+        seed_log_marg = _log_softmax_at_temperature(seed_logits, config.temperature)
+        seed_pll = _self_pll_from_log_marginals(seed_sequence, seed_log_marg, mutable_mask)
+        forward_pool.append(BeamCandidate(
+            sequence=seed_sequence, parent_pll=seed_pll, pll=seed_pll,
+            edits=0, depth=0, seed_sequence=seed_sequence,
+        ))
     keep_pool: list[BeamCandidate] = []  # accumulate across steps; do not include seed
 
     for step in range(1, config.edit_budget + 1):
@@ -189,35 +219,38 @@ def beam_search(
                 edits=template.edits,
                 depth=template.depth,
                 extra_scores=dict(template.extra_scores),
+                seed_sequence=template.seed_sequence,
             )
             all_children.extend(
-                _enumerate_children(template, seed_sequence, t_log_marg, mutable_mask)
+                _enumerate_children(template, template.seed_sequence, t_log_marg, mutable_mask)
             )
         if not all_children:
             break
 
-        # Deduplicate sequences reached via multiple parents at this step.
-        # Keep the highest-PLL copy (it'll dominate any ranking anyway).
-        seen: dict[str, BeamCandidate] = {}
+        # Preserve distinct origins until frontier selection: the same sequence
+        # can have different realized distances to different seeds.
+        seen: dict[tuple[str, str], BeamCandidate] = {}
         for c in all_children:
-            if c.sequence not in seen or c.pll > seen[c.sequence].pll:
-                seen[c.sequence] = c
+            key = (c.sequence, c.seed_sequence)
+            if key not in seen or c.pll > seen[key].pll:
+                seen[key] = c
         all_children = list(seen.values())
 
         # Score with auxiliary functions if guidance is enabled.
         if scoring_functions:
-            seqs = [c.sequence for c in all_children]
+            seqs = list(dict.fromkeys(c.sequence for c in all_children))
             for fn in scoring_functions:
-                vals = np.asarray(fn(seqs), dtype=np.float64)
-                for c, v in zip(all_children, vals):
-                    c.extra_scores[fn.name] = float(v)
+                vals = dict(zip(seqs, np.asarray(fn(seqs), dtype=np.float64)))
+                for c in all_children:
+                    c.extra_scores[fn.name] = float(vals[c.sequence])
 
         # Apply Gumbel perturbation to the PLL before any ranking.
         plls = np.array([c.pll for c in all_children])
         if config.gumbel:
-            u = rng.uniform(size=plls.shape).clip(1e-12, 1 - 1e-12)
-            gumbel = -np.log(-np.log(u))
-            perturbed_pll = plls + gumbel
+            seqs = list(dict.fromkeys(c.sequence for c in all_children))
+            u = rng.uniform(size=len(seqs)).clip(1e-12, 1 - 1e-12)
+            noise = dict(zip(seqs, -np.log(-np.log(u))))
+            perturbed_pll = plls + np.array([noise[c.sequence] for c in all_children])
         else:
             perturbed_pll = plls
 
@@ -256,13 +289,13 @@ def beam_search(
         # keep_pool admits everything (refines and single reverts included)
         # so the final output retains some local diversity around each
         # frontier point.
-        keep_pool.extend(all_children[: config.beam_keep])
+        keep_pool.extend(_unique_sequences(all_children)[: config.beam_keep])
         # Frontier maintains the realized-edits == depth invariant: the
         # forward pool only accepts children that strictly increase the
         # realized edit count vs their parent (which by invariant has
         # edits == step - 1 at this point in the loop).
         forward_eligible = [c for c in all_children if c.edits == step]
-        forward_pool = forward_eligible[: config.beam_forward]
+        forward_pool = _unique_sequences(forward_eligible)[: config.beam_forward]
         # Ensure the frontier itself is represented in the output even when
         # guidance ranks reverts/refines higher globally. Without this,
         # under heavy guidance pull toward the seed, +1-progress children
@@ -282,7 +315,7 @@ def beam_search(
             final_seen[c.sequence] = c
     by_edits: dict[int, list[BeamCandidate]] = {}
     for c in final_seen.values():
-        if c.edits == 0:
+        if c.edits == 0 or c.sequence in seeds:
             continue
         by_edits.setdefault(c.edits, []).append(c)
     final: list[BeamCandidate] = []
