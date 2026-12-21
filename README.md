@@ -202,3 +202,8 @@ Dropping the antigen costs binding across the board — AbMPNN's unguided beam a
 p(wild-type) on H3 (AbMPNN 0.632 → 0.577, ProteinMPNN 0.351 → 0.272), which in
 turn makes the Gibbs samplers 2.5–3.1x cheaper because fewer updates are wasted
 returning the wild-type residue.
+
+## License
+
+This repository is licensed under the MIT + NO CLAUDE License
+([`MITNC-1.0`](LICENSE), SPDX `LicenseRef-MITNC-1.0`).
